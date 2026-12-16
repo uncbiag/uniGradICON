@@ -4,10 +4,11 @@
 
 
 ## News
-- 🔥 [Finetuning code](./src/unigradicon/finetuning/README.md) for uniGradICON and multiGradICON is released (10/2026)
-- 🔥 uniGradICON [Slicer Extension](#-inference-via-slicer-extension) is available in [3D Slicer](https://www.slicer.org/) 5.7.0 Extensions Manager (12/2024)
+- [uniGradICON](https://www.sciencedirect.com/science/article/pii/S1361841526004792) has been accepted for publication in Medical Image Analysis with experiments on generalizability, transferability, and additional datasets (11/2026)
+- [Finetuning code](./src/unigradicon/finetuning/README.md) for uniGradICON and multiGradICON is released (10/2026)
+- uniGradICON [Slicer Extension](#-inference-via-slicer-extension) is available in [3D Slicer](https://www.slicer.org/) 5.7.0 Extensions Manager (12/2024)
 - 🏆 multiGradICON wins the best oral presentation at 2024 MICCAI Workshop for Biomedical Image Registration (WBIR) (10/2024)
-- 🔥 uniGradICON has been used as a baseline in [LUMIR Brain MRI Registration Challenge](https://github.com/JHU-MedImage-Reg/LUMIR_L2R) (6/2024)
+- uniGradICON has been used as a baseline in [LUMIR Brain MRI Registration Challenge](https://github.com/JHU-MedImage-Reg/LUMIR_L2R) (6/2024)
 
 
 ## Introduction
