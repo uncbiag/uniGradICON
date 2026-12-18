@@ -1,41 +1,188 @@
-import itk
+"""uniCARL-XL: the uniCARL architecture with every channel width doubled, 255k training steps.
+
+The network definition and a faster LNCC are vendored here so this CLI runs on the released
+icon_registration (>=1.1.9) without changes to it.
+"""
+import functools
 import os
 
-import footsteps
 import numpy as np
 import torch
 import torch.nn.functional as F
 
 import icon_registration as icon
-import icon_registration.network_wrappers as network_wrappers
-import icon_registration.networks as networks
-from icon_registration import config
-from icon_registration.losses import ICONLoss, to_floats
-from icon_registration.mermaidlite import compute_warped_image_multiNC
+import icon_registration.carl as carl
 import icon_registration.itk_wrapper
-
-input_shape = [1, 1, 160, 160, 160]
-
-import icon_registration.unicarl.register as register
+import icon_registration.networks as networks
 import icon_registration.unicarl.affine_decomposition as affine_decomposition
+import icon_registration.unicarl.fixed_point_carl as fpc
+import icon_registration.unicarl.register as register
+from icon_registration import config
+from icon_registration.losses import _get_gaussian_kernel1d
+from icon_registration.unicarl.dataset import reorient
 
 from unigradicon import maybe_cast
 
+input_shape = [1, 1, 160, 160, 160]
+
+WEIGHTS_NAME = "unicarl_xl_255k"
+WEIGHTS_URL = f"https://github.com/uncbiag/uniGradICON/releases/download/v1.0.7/{WEIGHTS_NAME}"
+WEIGHTS_DIR = "network_weights/unicarl_xl/"
+
+# Foreground-crop margin of the preprocessing: the XL checkpoints were trained with the
+# training loader's additional_crop_pixels=4.
+CROP = 4
+
+
+# ---------------------------------------------------------------------------------------------
+# Fast 3D Gaussian blur for LNCC (vendored from icon_registration's development branch).
+#
+# A "same"-padded separable Gaussian blur is a fixed linear map along each axis, so it can be
+# applied as three small matrix products instead of three single-channel conv3d calls: 2-10x
+# faster on GPU, equal to the conv version to ~1e-16 in float64. Wrapping it in an
+# autograd.Function whose backward applies the transposed matrices saves only the matrices for
+# the backward instead of a copy of the input per axis, which matters for instance optimization
+# at 160^3.
+# ---------------------------------------------------------------------------------------------
+
+@functools.lru_cache(maxsize=None)
+def _pad_blur_matrix(n, kernel_size, sigma, mode, device, dtype):
+    """[n, n] matrix of the 1D map: pad by kernel_size // 2 on each side with `mode`, then
+    convolve with the Gaussian kernel. kernel_size must be odd."""
+    kernel1d = _get_gaussian_kernel1d(kernel_size=kernel_size, sigma=sigma).double()
+    eye = torch.eye(n, dtype=torch.float64)[:, None, :]
+    out = torch.conv1d(F.pad(eye, (kernel_size // 2,) * 2, mode), kernel1d[None, None, :])
+    return out[:, 0, :].T.to(device, dtype).contiguous()
+
+
+def _apply_axes(x, matrices):
+    # apply matrices[i] along spatial axis i of [B, C, D, H, W]
+    for axis, M in zip((-3, -2, -1), matrices):
+        x = torch.matmul(x.transpose(axis, -1), M.T).transpose(axis, -1)
+    return x
+
+
+class _SeparableLinear(torch.autograd.Function):
+    """y = matrices applied along each spatial axis of x. A fixed linear map, so the backward is
+    the transposed map applied to the gradient: nothing is saved but the small matrices."""
+
+    @staticmethod
+    def forward(ctx, x, *matrices):
+        ctx.save_for_backward(*matrices)
+        return _apply_axes(x, matrices)
+
+    @staticmethod
+    def backward(ctx, grad):
+        return (_apply_axes(grad, [M.T for M in ctx.saved_tensors]),) + (None,) * len(ctx.saved_tensors)
+
+
+def gaussian_blur_3d(tensor, kernel_size, sigma):
+    """icon_registration.losses.gaussian_blur(tensor, kernel_size, sigma, padding="same") for
+    3D tensors and odd kernel_size."""
+    return _SeparableLinear.apply(tensor, *[
+        _pad_blur_matrix(n, kernel_size, sigma, "constant", tensor.device, tensor.dtype)
+        for n in tensor.shape[2:]
+    ])
+
+
+class SquaredLNCC(icon.losses.LNCC):
+    """The similarity uniCARL is trained with (unigradicon_train_parallel.SquaredLNCC), with the
+    fast blur."""
+
+    def blur(self, tensor):
+        return gaussian_blur_3d(tensor, self.sigma * 4 + 1, self.sigma)
+
+    def __call__(self, image_A, image_B):
+        I = image_A
+        J = image_B
+        assert I.shape == J.shape, "The shape of image I and J should be the same."
+        return torch.mean(
+            1
+            - ((self.blur(I * J) - (self.blur(I) * self.blur(J)))
+            / torch.sqrt(
+                (torch.relu(self.blur(I * I) - self.blur(I) ** 2) + 0.0001)
+                * (torch.relu(self.blur(J * J) - self.blur(J) ** 2) + 0.0001)
+            ))**2
+        )
+
+
+# ---------------------------------------------------------------------------------------------
+# Network definition: icon_registration.unicarl.unigradicon_train_parallel.make_net
+# (equivariantize=False) with every channel width multiplied by `width`, and without the
+# training-time augmentation wrapper.
+# ---------------------------------------------------------------------------------------------
+
+def _unet(dimension, width):
+    # networks.tallUNet2 with every channel count multiplied by width
+    return networks.UNet2(
+        5,
+        [[2] + [c * width for c in (16, 32, 64, 256, 512)], [c * width for c in (16, 32, 64, 128, 256)]],
+        dimension,
+    )
+
+
+def make_network(dimension=3, width=2):
+    encoder_dim = 384 * width
+    encoder = fpc.SomeDownsampleNoDilationNet(dimension=dimension, output_dim=encoder_dim)
+    ts = fpc.AttentionFeaturizer(encoder, dimension=dimension)
+    # AttentionRegistration reads its feature width from the module global fpc.MODEL_DIM (384)
+    for m in ts.modules():
+        if isinstance(m, fpc.AttentionRegistration):
+            m.dim = encoder_dim
+
+    ts = icon.network_wrappers.DownsampleNet(ts, dimension)
+    for _ in range(3):
+        ts = icon.TwoStepRegistration(
+            fpc.Blur(ts, 21),
+            icon.network_wrappers.DownsampleNet(carl.RotationFunctionFromVectorField(_unet(dimension, width)), dimension),
+        )
+    for _ in range(2):
+        ts = icon.TwoStepRegistration(
+            fpc.Blur(ts, 11),
+            icon.network_wrappers.DownsampleNet(carl.RotationFunctionFromVectorField(_unet(dimension, width)), dimension),
+        )
+    ts = icon.network_wrappers.DownsampleNet(ts, dimension)
+    ts = icon.TwoStepRegistration(
+        fpc.Blur(ts, 8),
+        carl.RotationFunctionFromVectorField(_unet(dimension, width)),
+    )
+    net = icon.losses.GradientICONSparse(ts, SquaredLNCC(sigma=4), lmbda=1.5)
+    net.assign_identity_map(input_shape)
+    return net
+
+
 def get_unicarl():
-    from os.path import exists
-    weights_location = "network_weights/unicarl_preview/longleaf_unicarl_8"
-    if not exists(weights_location):
-        print("Downloading pretrained unicarl model")
+    weights_location = os.path.join(WEIGHTS_DIR, WEIGHTS_NAME)
+    if not os.path.exists(weights_location):
+        print("Downloading pretrained uniCARL-XL model")
         import urllib.request
-        import os
-        download_path = "https://github.com/uncbiag/uniGradICON/releases/download/v1.0.4/longleaf_unicarl_8"
-        os.makedirs("network_weights/unicarl_preview/", exist_ok=True)
-        urllib.request.urlretrieve(download_path, weights_location)
+        os.makedirs(WEIGHTS_DIR, exist_ok=True)
+        urllib.request.urlretrieve(WEIGHTS_URL, weights_location)
     print(f"Loading weights from {weights_location}")
-    net = register.get_model(path=weights_location)
+    state = torch.load(weights_location, map_location="cpu")
+    # The checkpoint is the state of the training network's regis_net, inside the two
+    # augmentation wrappers (which have no parameters): keep the registration network proper.
+    prefix = "netPsi.netPsi."
+    state = {k[len(prefix):]: v for k, v in state.items() if k.startswith(prefix)}
+    net = make_network()
+    net.regis_net.load_state_dict(state, strict=True)
     net.to(config.device)
     net.eval()
     return net
+
+
+def preprocess(image, crop=CROP):
+    """uniCARL's input normalization: reorient, crop constant borders (+ `crop` voxels),
+    1st..99th percentile -> [0, 1]."""
+    import itk
+    image = itk.CastImageFilter[type(image), itk.Image[itk.F, 3]].New()(image)
+    image = reorient(image)
+    image = register.itk_crop_foreground(image, additional_crop_pixels=crop)
+    arr = torch.tensor(np.array(image))
+    min_ = register.quantile(arr, .01).item()
+    max_ = register.quantile(arr, .99).item()
+    image = itk.clamp_image_filter(image, Bounds=(min_, max_))
+    return itk.shift_scale_image_filter(image, shift=-min_, scale=1 / (max_ - min_))
 
 
 def main():
@@ -45,7 +192,7 @@ def main():
     parser.add_argument("--fixed", required=True, type=str,
                          help="The path of the fixed image.")
     parser.add_argument("--moving", required=True, type=str,
-                         help="The path of the fixed image.")
+                         help="The path of the moving image.")
     parser.add_argument("--transform_out", required=True,
                          type=str, help="The path to save the transform.")
     parser.add_argument("--warped_moving_out", required=False,
@@ -53,13 +200,11 @@ def main():
     parser.add_argument("--io_iterations", required=False,
                          default="50", help="The number of IO iterations. Default is 50. Set to 'None' to disable IO.")
     args = parser.parse_args()
-    
 
-    net = get_unicarl() 
+    net = get_unicarl()
 
     fixed = itk.imread(args.fixed)
     moving = itk.imread(args.moving)
-    
 
     if args.io_iterations == "None":
         io_iterations = None
@@ -68,8 +213,8 @@ def main():
 
     phi_AB, phi_BA = icon_registration.itk_wrapper.register_pair(
         net,
-        register.preprocess(moving),
-        register.preprocess(fixed),
+        preprocess(moving),
+        preprocess(fixed),
         finetune_steps=io_iterations)
     phi_AB = affine_decomposition.decompose_icon_itk_transform(phi_AB)
 
@@ -87,4 +232,3 @@ def main():
                 )
         warped_moving_image = maybe_cast_back(warped_moving_image)
         itk.imwrite(warped_moving_image, args.warped_moving_out)
-
