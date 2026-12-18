@@ -26,7 +26,11 @@ from unigradicon import maybe_cast
 input_shape = [1, 1, 160, 160, 160]
 
 WEIGHTS_NAME = "unicarl_xl_255k"
-WEIGHTS_URL = f"https://github.com/uncbiag/uniGradICON/releases/download/v1.0.7/{WEIGHTS_NAME}"
+WEIGHTS_URL = "https://github.com/uncbiag/uniGradICON/releases/download/v1.0.7/"
+# The checkpoint is over GitHub's 2 GiB release asset limit, so it is released in parts
+# (split -n 2 -d -a 1 WEIGHTS WEIGHTS_NAME.part), joined and checked after download.
+WEIGHTS_PARTS = [f"{WEIGHTS_NAME}.part0", f"{WEIGHTS_NAME}.part1"]
+WEIGHTS_SHA256 = "8346b5bbca5ca53d57bc9e7a2f299a8a2b5a0339d231311f9e3f378bc927bd7c"
 WEIGHTS_DIR = "network_weights/unicarl_xl/"
 
 # Foreground-crop margin of the preprocessing: the XL checkpoints were trained with the
@@ -198,13 +202,34 @@ def make_network(dimension=3, width=2):
     return net
 
 
+def download_weights(weights_location):
+    """Download the checkpoint's parts and join them into weights_location. Written to a
+    temporary file and renamed only once the hash matches, so an interrupted or corrupt
+    download is never loaded."""
+    import hashlib
+    import shutil
+    import urllib.request
+    os.makedirs(os.path.dirname(weights_location), exist_ok=True)
+    partial = weights_location + ".download"
+    sha256 = hashlib.sha256()
+    with open(partial, "wb") as out:
+        for part in WEIGHTS_PARTS:
+            print(f"Downloading {WEIGHTS_URL + part}")
+            with urllib.request.urlopen(WEIGHTS_URL + part) as response:
+                while chunk := response.read(1 << 24):
+                    sha256.update(chunk)
+                    out.write(chunk)
+    if sha256.hexdigest() != WEIGHTS_SHA256:
+        os.remove(partial)
+        raise RuntimeError(f"Downloaded uniCARL-XL weights have the wrong sha256 ({sha256.hexdigest()})")
+    shutil.move(partial, weights_location)
+
+
 def get_unicarl():
     weights_location = os.path.join(WEIGHTS_DIR, WEIGHTS_NAME)
     if not os.path.exists(weights_location):
         print("Downloading pretrained uniCARL-XL model")
-        import urllib.request
-        os.makedirs(WEIGHTS_DIR, exist_ok=True)
-        urllib.request.urlretrieve(WEIGHTS_URL, weights_location)
+        download_weights(weights_location)
     print(f"Loading weights from {weights_location}")
     state = torch.load(weights_location, map_location="cpu")
     # The checkpoint is the state of the training network's regis_net, inside the two
