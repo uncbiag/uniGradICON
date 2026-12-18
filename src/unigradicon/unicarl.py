@@ -1,7 +1,7 @@
 """uniCARL-XL: the uniCARL architecture with every channel width doubled, 255k training steps.
 
-The network definition and a faster LNCC are vendored here so this CLI runs on the released
-icon_registration (>=1.1.9) without changes to it.
+The network definition and faster 3D blurs (LNCC and fpc.Blur) are vendored here so this CLI
+runs on the released icon_registration (>=1.1.9) without changes to it.
 """
 import functools
 import os
@@ -35,7 +35,8 @@ CROP = 4
 
 
 # ---------------------------------------------------------------------------------------------
-# Fast 3D Gaussian blur for LNCC (vendored from icon_registration's development branch).
+# Fast 3D Gaussian blurs for LNCC and fpc.Blur (vendored from icon_registration's
+# development branch).
 #
 # A "same"-padded separable Gaussian blur is a fixed linear map along each axis, so it can be
 # applied as three small matrix products instead of three single-channel conv3d calls: 2-10x
@@ -63,26 +64,72 @@ def _apply_axes(x, matrices):
 
 
 class _SeparableLinear(torch.autograd.Function):
-    """y = matrices applied along each spatial axis of x. A fixed linear map, so the backward is
-    the transposed map applied to the gradient: nothing is saved but the small matrices."""
+    """y = sum_k coefs[k] * (matrices[3k:3k+3] applied along the 3 spatial axes of x).
+
+    A fixed linear map, so the backward is the transposed map applied to the gradient: nothing
+    is saved but the small matrices."""
 
     @staticmethod
-    def forward(ctx, x, *matrices):
+    def forward(ctx, x, coefs, *matrices):
+        ctx.coefs = coefs
         ctx.save_for_backward(*matrices)
-        return _apply_axes(x, matrices)
+        return _combine(x, coefs, matrices, transpose=False)
 
     @staticmethod
     def backward(ctx, grad):
-        return (_apply_axes(grad, [M.T for M in ctx.saved_tensors]),) + (None,) * len(ctx.saved_tensors)
+        return (_combine(grad, ctx.coefs, ctx.saved_tensors, transpose=True), None) + (None,) * len(ctx.saved_tensors)
+
+
+def _combine(x, coefs, matrices, transpose):
+    out = None
+    for k, c in enumerate(coefs):
+        mats = matrices[3 * k: 3 * k + 3]
+        term = _apply_axes(x, [M.T for M in mats] if transpose else mats)
+        term = term if c == 1 else c * term
+        out = term if out is None else out + term
+    return out
+
+
+def _blur_axes(x, matrices, coefs=(1,)):
+    return _SeparableLinear.apply(x, tuple(coefs), *matrices)
 
 
 def gaussian_blur_3d(tensor, kernel_size, sigma):
     """icon_registration.losses.gaussian_blur(tensor, kernel_size, sigma, padding="same") for
     3D tensors and odd kernel_size."""
-    return _SeparableLinear.apply(tensor, *[
+    return _blur_axes(tensor, [
         _pad_blur_matrix(n, kernel_size, sigma, "constant", tensor.device, tensor.dtype)
         for n in tensor.shape[2:]
     ])
+
+
+def even_blur_3d(tensor, sigma):
+    """fixed_point_carl.even_blur for 3D. even_pad = 2 * replicate - reflect is not separable
+    on its own, but each of the two pads is, so the blur is the difference of two separable
+    blurs."""
+    kernel_size = 3 * sigma
+    kernel_size += 1 - kernel_size % 2
+
+    def mats(mode):
+        return [_pad_blur_matrix(n, kernel_size, sigma, mode, tensor.device, tensor.dtype) for n in tensor.shape[2:]]
+    return _blur_axes(tensor, mats("replicate") + mats("reflect"), coefs=(2, -1))
+
+
+class Blur(fpc.Blur):
+    """fixed_point_carl.Blur (no parameters) with the fast 3D even_blur."""
+
+    def forward(self, A, B):
+        self.identity_map.isIdentity = True
+        phi = self.net(A, B)(self.identity_map)
+        phi = even_blur_3d(phi, self.radius)
+        field = self.as_function(phi - self.identity_map)
+
+        def transform(coords):
+            if hasattr(coords, "isIdentity") and coords.shape[1:] == phi.shape[1:]:
+                return phi
+            coords_reflected = coords - 2 * coords * (coords < 0) - 2 * (coords - 1) * (coords > 1)
+            return coords + 2 * field(coords) - field(coords_reflected)
+        return transform
 
 
 class SquaredLNCC(icon.losses.LNCC):
@@ -133,17 +180,17 @@ def make_network(dimension=3, width=2):
     ts = icon.network_wrappers.DownsampleNet(ts, dimension)
     for _ in range(3):
         ts = icon.TwoStepRegistration(
-            fpc.Blur(ts, 21),
+            Blur(ts, 21),
             icon.network_wrappers.DownsampleNet(carl.RotationFunctionFromVectorField(_unet(dimension, width)), dimension),
         )
     for _ in range(2):
         ts = icon.TwoStepRegistration(
-            fpc.Blur(ts, 11),
+            Blur(ts, 11),
             icon.network_wrappers.DownsampleNet(carl.RotationFunctionFromVectorField(_unet(dimension, width)), dimension),
         )
     ts = icon.network_wrappers.DownsampleNet(ts, dimension)
     ts = icon.TwoStepRegistration(
-        fpc.Blur(ts, 8),
+        Blur(ts, 8),
         carl.RotationFunctionFromVectorField(_unet(dimension, width)),
     )
     net = icon.losses.GradientICONSparse(ts, SquaredLNCC(sigma=4), lmbda=1.5)
