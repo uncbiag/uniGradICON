@@ -1,4 +1,5 @@
-"""uniCARL-XL: the uniCARL architecture with every channel width doubled, 255k training steps.
+"""uniCARL-XL: the uniCARL architecture with every channel width doubled, plus a second
+full-resolution step (50k training steps).
 
 The network definition and faster 3D blurs (LNCC and fpc.Blur) are vendored here so this CLI
 runs on the released icon_registration (>=1.1.9) without changes to it.
@@ -25,12 +26,9 @@ from unigradicon import maybe_cast
 
 input_shape = [1, 1, 160, 160, 160]
 
-WEIGHTS_NAME = "unicarl_xl_255k"
-WEIGHTS_URL = "https://github.com/uncbiag/uniGradICON/releases/download/v1.0.7/"
-# The checkpoint is over GitHub's 2 GiB release asset limit, so it is released in parts
-# (split -n 2 -d -a 1 WEIGHTS WEIGHTS_NAME.part), joined and checked after download.
-WEIGHTS_PARTS = [f"{WEIGHTS_NAME}.part0", f"{WEIGHTS_NAME}.part1"]
-WEIGHTS_SHA256 = "8346b5bbca5ca53d57bc9e7a2f299a8a2b5a0339d231311f9e3f378bc927bd7c"
+WEIGHTS_NAME = "secondstep_50k"
+WEIGHTS_URL = "https://huggingface.co/fdehfdsadfsa/unicarl-xl-secondstep/resolve/main/"
+WEIGHTS_SHA256 = "ca331db44875620ec1ef08935c2deca4c6aa6b36b9972674b45003445592f4cc"
 WEIGHTS_DIR = "network_weights/unicarl_xl/"
 
 # Foreground-crop margin of the preprocessing: the XL checkpoints were trained with the
@@ -197,32 +195,52 @@ def make_network(dimension=3, width=2):
         Blur(ts, 8),
         carl.RotationFunctionFromVectorField(_unet(dimension, width)),
     )
+    # The second full-resolution step, trained on top of the steps above (blur radius 4 on them).
+    ts = icon.TwoStepRegistration(
+        Blur(ts, 4),
+        carl.RotationFunctionFromVectorField(_unet(dimension, width)),
+    )
     net = icon.losses.GradientICONSparse(ts, SquaredLNCC(sigma=4), lmbda=1.5)
     net.assign_identity_map(input_shape)
     return net
 
 
 def download_weights(weights_location):
-    """Download the checkpoint's parts and join them into weights_location. Written to a
-    temporary file and renamed only once the hash matches, so an interrupted or corrupt
-    download is never loaded."""
+    """Download the checkpoint to weights_location. Written to a temporary file and renamed only
+    once the hash matches, so an interrupted or corrupt download is never loaded."""
     import hashlib
     import shutil
     import urllib.request
     os.makedirs(os.path.dirname(weights_location), exist_ok=True)
     partial = weights_location + ".download"
     sha256 = hashlib.sha256()
-    with open(partial, "wb") as out:
-        for part in WEIGHTS_PARTS:
-            print(f"Downloading {WEIGHTS_URL + part}")
-            with urllib.request.urlopen(WEIGHTS_URL + part) as response:
-                while chunk := response.read(1 << 24):
-                    sha256.update(chunk)
-                    out.write(chunk)
+    print(f"Downloading {WEIGHTS_URL + WEIGHTS_NAME}")
+    with open(partial, "wb") as out, urllib.request.urlopen(WEIGHTS_URL + WEIGHTS_NAME) as response:
+        while chunk := response.read(1 << 24):
+            sha256.update(chunk)
+            out.write(chunk)
     if sha256.hexdigest() != WEIGHTS_SHA256:
         os.remove(partial)
         raise RuntimeError(f"Downloaded uniCARL-XL weights have the wrong sha256 ({sha256.hexdigest()})")
     shutil.move(partial, weights_location)
+
+
+def checkpoint_unets(net):
+    """Activation checkpointing for every UNet2 in net, so instance optimization fits in 24 GB
+    with the second full-resolution step. The net runs in eval mode (BatchNorm reads its running
+    statistics and the forward has no side effects), so recomputing the forward in the backward
+    gives the same result. No effect without grad."""
+    import torch.utils.checkpoint
+    for m in net.modules():
+        if type(m) is not networks.UNet2:
+            continue
+
+        def forward(x, y, plain=m.forward):
+            if not torch.is_grad_enabled():
+                return plain(x, y)
+            return torch.utils.checkpoint.checkpoint(plain, x, y, use_reentrant=False)
+        m.forward = forward
+    return net
 
 
 def get_unicarl():
@@ -240,6 +258,7 @@ def get_unicarl():
     net.regis_net.load_state_dict(state, strict=True)
     net.to(config.device)
     net.eval()
+    checkpoint_unets(net)
     return net
 
 
