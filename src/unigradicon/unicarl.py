@@ -276,6 +276,49 @@ def preprocess(image, crop=CROP):
     return itk.shift_scale_image_filter(image, shift=-min_, scale=1 / (max_ - min_))
 
 
+def pad_residual_to_extent(phi, image):
+    """Extend the residual displacement field of a decomposed transform (decompose_icon_itk_transform) to cover all of
+    `image`, by repeating its edge values.
+
+    The residual lives on the network's grid, which covers only the cropped foreground. Outside its buffer ITK's
+    DisplacementFieldTransform adds no displacement, so the transform would jump from affine + residual to the affine
+    alone at the crop's edge. Padded, it keeps the residual's nearest value there and the affine part carries on.
+    """
+    import itk
+
+    dimension = image.GetImageDimension()
+    to_grid = phi.GetNthTransform(3)  # applied first: a point of `image` to the network's grid
+    residual = itk.DisplacementFieldTransform[itk.D, dimension].cast(phi.GetNthTransform(2))
+    field = residual.GetDisplacementField()
+    array = itk.array_from_image(field)
+    size = np.array(array.shape[:dimension][::-1])
+    origin = np.array(field.GetOrigin())
+
+    extent = image.GetLargestPossibleRegion().GetSize()
+    corners = np.array([
+        to_grid.TransformPoint(image.TransformIndexToPhysicalPoint([int(c * (n - 1)) for c, n in zip(corner, extent)]))
+        for corner in np.ndindex(*(2,) * dimension)
+    ])
+    # one voxel beyond the corners, so that interpolation at the image's edge stays inside the buffer
+    low = np.maximum(0, np.ceil(origin - corners.min(0)).astype(int) + 1)
+    high = np.maximum(0, np.ceil(corners.max(0) - (origin + size - 1)).astype(int) + 1)
+    padded = np.pad(array, [(lo, hi) for lo, hi in zip(low[::-1], high[::-1])] + [(0, 0)], mode="edge")
+
+    padded_field = itk.image_from_array(np.ascontiguousarray(padded), is_vector=True)
+    padded_field.SetOrigin(tuple(float(v) for v in origin - low))
+    padded_field.SetSpacing(field.GetSpacing())
+    padded_field.SetDirection(field.GetDirection())
+    extended = itk.DisplacementFieldTransform[itk.D, dimension].New()
+    extended.SetDisplacementField(padded_field)
+
+    result = itk.CompositeTransform[itk.D, dimension].New()
+    result.PrependTransform(phi.GetNthTransform(3))
+    result.PrependTransform(extended)
+    result.PrependTransform(phi.GetNthTransform(1))
+    result.PrependTransform(phi.GetNthTransform(0))
+    return result
+
+
 def main():
     import itk
     import argparse
@@ -308,6 +351,7 @@ def main():
         preprocess(fixed),
         finetune_steps=io_iterations)
     phi_AB = affine_decomposition.decompose_icon_itk_transform(phi_AB)
+    phi_AB = pad_residual_to_extent(phi_AB, fixed)
 
     itk.transformwrite([phi_AB], args.transform_out)
 
